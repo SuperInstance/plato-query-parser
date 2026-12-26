@@ -147,30 +147,50 @@ impl QueryParser {
             .map(|c| c.value.clone())
             .collect();
 
-        // Extract meta commands
-        let meta_tokens: Vec<&Token> = tokens
-            .iter()
-            .filter(|t| t.token_type == TokenType::Word && t.value.starts_with("sort:"))
-            .collect();
-        if let Some(mt) = meta_tokens.first() {
-            if let Some((_, v)) = mt.value.split_once(':') {
-                pq.sort_by = v.to_string();
-            }
-        }
-
-        let limit_tokens: Vec<&Token> = tokens
-            .iter()
-            .filter(|t| t.token_type == TokenType::Word && t.value.starts_with("limit:"))
-            .collect();
-        if let Some(lt) = limit_tokens.first() {
-            if let Some((_, v)) = lt.value.split_once(':') {
-                if let Ok(n) = v.parse::<i32>() {
-                    pq.limit = n;
+        // Extract meta commands (sort:, order:, limit:, page:)
+        for (idx, t) in tokens.iter().enumerate() {
+            let Some(name) = self.meta_op_name(t) else {
+                continue;
+            };
+            let value = tokens
+                .get(idx + 1)
+                .map(|next| next.value.clone())
+                .unwrap_or_default();
+            match name {
+                "sort" | "order" => pq.sort_by = value,
+                "limit" => {
+                    if let Ok(n) = value.parse::<i32>() {
+                        pq.limit = n;
+                    }
                 }
+                "page" => {
+                    if let Ok(n) = value.parse::<i32>() {
+                        pq.page = n;
+                    }
+                }
+                _ => {}
             }
         }
 
         pq
+    }
+
+    /// Returns the meta command name ("sort", "order", "limit", "page") for a
+    /// token that acts as a meta command, if any.
+    fn meta_op_name<'a>(&self, token: &'a Token) -> Option<&'a str> {
+        if token.token_type != TokenType::Operator {
+            return None;
+        }
+        let name = token.value.trim_end_matches(':');
+        if self
+            .sort_ops
+            .iter()
+            .any(|op| op.trim_end_matches(':') == name)
+        {
+            Some(name)
+        } else {
+            None
+        }
     }
 
     fn tokenize(&self, query: &str) -> Vec<Token> {
@@ -239,7 +259,10 @@ impl QueryParser {
                     position: i,
                 });
                 i += 1;
-            } else if c == ':' && !tokens.is_empty() && tokens.last().unwrap().token_type == TokenType::Word {
+            } else if c == ':'
+                && !tokens.is_empty()
+                && tokens.last().unwrap().token_type == TokenType::Word
+            {
                 if let Some(last) = tokens.last_mut() {
                     last.value.push(':');
                     last.token_type = TokenType::Operator;
@@ -257,6 +280,13 @@ impl QueryParser {
                 tokens.push(Token {
                     token_type: TokenType::Comparison,
                     value: c.to_string(),
+                    position: i,
+                });
+                i += 1;
+            } else if c == '~' {
+                tokens.push(Token {
+                    token_type: TokenType::Comparison,
+                    value: "~".to_string(),
                     position: i,
                 });
                 i += 1;
@@ -286,6 +316,10 @@ impl QueryParser {
                         && !"()\":*!~<>=".contains(chars[j])
                     {
                         j += 1;
+                    }
+                    if j == i {
+                        // Guarantee forward progress on stray punctuation.
+                        j = i + 1;
                     }
                     let word: String = chars[i..j].iter().collect();
                     let lower_word = word.to_lowercase();
@@ -319,7 +353,16 @@ impl QueryParser {
 
             if t.token_type == TokenType::Operator && i + 1 < tokens.len() {
                 let field_name = t.value.trim_end_matches(':');
-                let field_name = self.field_aliases.get(field_name).map(|s| s.as_str()).unwrap_or(field_name);
+                if self.meta_op_name(t).is_some() {
+                    // Meta commands are consumed by parse(), they are not clauses.
+                    i += 2;
+                    continue;
+                }
+                let field_name = self
+                    .field_aliases
+                    .get(field_name)
+                    .map(|s| s.as_str())
+                    .unwrap_or(field_name);
                 let next_t = &tokens[i + 1];
                 clauses.push(QueryClause {
                     field: field_name.to_string(),
@@ -365,13 +408,6 @@ impl QueryParser {
                     ..QueryClause::default()
                 });
                 i += 2;
-            } else if t.token_type == TokenType::Word && t.value.contains(':') {
-                let starts_with_sort_op = self.sort_ops.iter().any(|op| t.value.starts_with(op));
-                if starts_with_sort_op {
-                    i += 1;
-                } else {
-                    i += 1;
-                }
             } else {
                 i += 1;
             }
@@ -441,5 +477,32 @@ mod tests {
         let parser = QueryParser::new();
         let sql = parser.to_sql_like("domain:test");
         assert!(sql.contains("domain = 'test'"));
+    }
+
+    #[test]
+    fn test_meta_commands_are_applied() {
+        let parser = QueryParser::new();
+        let pq = parser.parse("sort:date limit:50 page:3");
+        assert_eq!(pq.sort_by, "date");
+        assert_eq!(pq.limit, 50);
+        assert_eq!(pq.page, 3);
+        assert!(pq.clauses.is_empty());
+    }
+
+    #[test]
+    fn test_meta_command_with_invalid_limit_keeps_default() {
+        let parser = QueryParser::new();
+        let pq = parser.parse("limit:abc");
+        assert_eq!(pq.limit, 20);
+    }
+
+    #[test]
+    fn test_contains_operator_builds_clause() {
+        let parser = QueryParser::new();
+        let pq = parser.parse("name~foo");
+        assert_eq!(pq.clauses.len(), 1);
+        assert_eq!(pq.clauses[0].field, "name");
+        assert_eq!(pq.clauses[0].operator, "~");
+        assert_eq!(pq.clauses[0].value, "foo");
     }
 }

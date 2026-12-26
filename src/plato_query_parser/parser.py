@@ -1,8 +1,7 @@
 """Query parser — natural language to structured queries with tokenization and AST."""
-import re
 from dataclasses import dataclass, field
-from typing import Optional
 from enum import Enum
+from typing import Optional
 
 class TokenType(Enum):
     WORD = "word"
@@ -59,15 +58,35 @@ class QueryParser:
         pq.keywords = [t.value for t in tokens if t.type == TokenType.WORD]
         pq.tags = [c.value for c in pq.clauses if c.field == "tags"]
         pq.domains = [c.value for c in pq.clauses if c.field == "domain"]
-        # Extract meta commands
-        meta_tokens = [t for t in tokens if t.type == TokenType.WORD and t.value.startswith("sort:")]
-        if meta_tokens:
-            pq.sort_by = meta_tokens[0].value.split(":", 1)[1]
-        limit_tokens = [t for t in tokens if t.type == TokenType.WORD and t.value.startswith("limit:")]
-        if limit_tokens:
-            try: pq.limit = int(limit_tokens[0].value.split(":", 1)[1])
-            except: pass
+        # Extract meta commands (sort:, order:, limit:, page:)
+        for idx, token in enumerate(tokens):
+            name = self._meta_op_name(token)
+            if name is None:
+                continue
+            value = tokens[idx + 1].value if idx + 1 < len(tokens) else ""
+            if name in ("sort", "order"):
+                pq.sort_by = value
+            elif name == "limit":
+                try:
+                    pq.limit = int(value)
+                except ValueError:
+                    pass
+            elif name == "page":
+                try:
+                    pq.page = int(value)
+                except ValueError:
+                    pass
         return pq
+
+    def _meta_op_name(self, token: Token) -> Optional[str]:
+        """Return the meta command name ("sort", "order", "limit", "page") if any."""
+        if token.type != TokenType.OPERATOR:
+            return None
+        name = token.value.rstrip(":")
+        for op in self.SORT_OPS:
+            if op.rstrip(":") == name:
+                return name
+        return None
 
     def _tokenize(self, query: str) -> list[Token]:
         tokens = []
@@ -109,6 +128,9 @@ class QueryParser:
             elif c in "><=":
                 tokens.append(Token(TokenType.COMPARISON, c, i))
                 i += 1
+            elif c == "~":
+                tokens.append(Token(TokenType.COMPARISON, "~", i))
+                i += 1
             elif query[i:].lower().startswith(tuple(f" {op} " for op in self.LOGIC_OPS)):
                 for op in self.LOGIC_OPS:
                     if query[i:].lower().startswith(f" {op} "):
@@ -119,6 +141,9 @@ class QueryParser:
                 j = i
                 while j < len(query) and not query[j].isspace() and query[j] not in '()":*!~<>=':
                     j += 1
+                if j == i:
+                    # Guarantee forward progress on stray punctuation.
+                    j = i + 1
                 word = query[i:j]
                 if word.lower() in self.LOGIC_OPS:
                     tokens.append(Token(TokenType.LOGIC, word.upper(), i))
@@ -137,6 +162,10 @@ class QueryParser:
             # field:value pattern
             if t.type == TokenType.OPERATOR and i + 1 < len(tokens):
                 field_name = t.value.rstrip(":")
+                if self._meta_op_name(t) is not None:
+                    # Meta commands are consumed by parse(), they are not clauses.
+                    i += 2
+                    continue
                 field_name = self.FIELD_ALIASES.get(field_name, field_name)
                 next_t = tokens[i + 1]
                 value = next_t.value
@@ -165,9 +194,6 @@ class QueryParser:
                     i += 2
                 else:
                     i += 1
-            # meta commands (sort:, limit:, etc.)
-            elif t.type == TokenType.WORD and ":" in t.value and t.value.startswith(tuple(self.SORT_OPS)):
-                i += 1
             else:
                 i += 1
         return clauses

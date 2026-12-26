@@ -1,6 +1,11 @@
 [package]
 name = "plato_query_parser"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+description = "Parses search strings into clauses, tags and keywords, and prints them as SQL"
+license = "MIT"
+repository = "https://github.com/SuperInstance/plato-query-parser"
+readme = "README.md"
+exclude = ["dist/", "src/plato_query_parser/", "tests/test_parser.py", "pyproject.toml", ".github/"]
 
 [dependencies]

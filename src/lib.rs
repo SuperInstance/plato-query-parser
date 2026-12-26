@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,6 +55,9 @@ pub struct ParsedQuery {
     pub sort_order: String,
     pub limit: i32,
     pub page: i32,
+    /// Parts of the query that could not be understood. When this is not empty,
+    /// the other fields are incomplete and `to_sql_like` refuses.
+    pub errors: Vec<String>,
 }
 
 impl Default for ParsedQuery {
@@ -67,14 +72,13 @@ impl Default for ParsedQuery {
             sort_order: "desc".to_string(),
             limit: 20,
             page: 1,
+            errors: Vec::new(),
         }
     }
 }
 
 pub struct QueryParser {
     operators: Vec<String>,
-    logic_ops: Vec<String>,
-    sort_ops: Vec<String>,
     field_aliases: HashMap<String, String>,
 }
 
@@ -86,364 +90,292 @@ impl Default for QueryParser {
 
 impl QueryParser {
     pub fn new() -> Self {
-        let mut field_aliases = HashMap::new();
-        field_aliases.insert("domain".to_string(), "domain".to_string());
-        field_aliases.insert("tag".to_string(), "tags".to_string());
-        field_aliases.insert("room".to_string(), "room".to_string());
-        field_aliases.insert("from".to_string(), "created_after".to_string());
-        field_aliases.insert("before".to_string(), "created_before".to_string());
-        field_aliases.insert("confidence".to_string(), "confidence".to_string());
-        field_aliases.insert("author".to_string(), "author".to_string());
-
+        let field_aliases = [
+            ("domain", "domain"),
+            ("tag", "tags"),
+            ("room", "room"),
+            ("from", "created_after"),
+            ("before", "created_before"),
+            ("confidence", "confidence"),
+            ("author", "author"),
+        ]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+        let operators = [
+            "=", "!=", ">", "<", ">=", "<=", "~", "contains", "starts", "ends",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         QueryParser {
-            operators: vec![
-                "=".to_string(),
-                "!=".to_string(),
-                ">".to_string(),
-                "<".to_string(),
-                ">=".to_string(),
-                "<=".to_string(),
-                "~".to_string(),
-                "contains".to_string(),
-                "starts".to_string(),
-                "ends".to_string(),
-            ],
-            logic_ops: vec!["and".to_string(), "or".to_string(), "not".to_string()],
-            sort_ops: vec![
-                "sort:".to_string(),
-                "order:".to_string(),
-                "limit:".to_string(),
-                "page:".to_string(),
-            ],
+            operators,
             field_aliases,
         }
     }
 
+    /// Parses a query. Every search term becomes a clause (bare words and quoted
+    /// text search `content`); `AND` is implied, `OR` binds more loosely than
+    /// `AND`, `NOT` or a leading `-` negates the next term. What cannot be
+    /// understood is listed in `errors`.
     pub fn parse(&self, query: &str) -> ParsedQuery {
-        if query.trim().is_empty() {
-            return ParsedQuery::default();
-        }
-        let tokens = self.tokenize(query);
         let mut pq = ParsedQuery {
             raw: query.to_string(),
             ..ParsedQuery::default()
         };
-        pq.clauses = self.build_clauses(&tokens);
-        pq.keywords = tokens
-            .iter()
-            .filter(|t| t.token_type == TokenType::Word)
-            .map(|t| t.value.clone())
-            .collect();
-        pq.tags = pq
-            .clauses
-            .iter()
-            .filter(|c| c.field == "tags")
-            .map(|c| c.value.clone())
-            .collect();
-        pq.domains = pq
-            .clauses
-            .iter()
-            .filter(|c| c.field == "domain")
-            .map(|c| c.value.clone())
-            .collect();
-
-        // Extract meta commands (sort:, order:, limit:, page:)
-        for (idx, t) in tokens.iter().enumerate() {
-            let Some(name) = self.meta_op_name(t) else {
-                continue;
+        let tokens = self.tokenize(query, &mut pq.errors);
+        let mut tokens = tokens.into_iter().peekable();
+        let mut negated = false;
+        let mut logic: Option<&str> = None;
+        while let Some(t) = tokens.next() {
+            let (field, operator, value) = match t.token_type {
+                TokenType::Negation => {
+                    negated = !negated;
+                    continue;
+                }
+                TokenType::Logic => {
+                    if logic.is_some() || negated || pq.clauses.is_empty() {
+                        pq.errors.push(format!("misplaced {}", t.value));
+                    }
+                    logic = Some(if t.value == "OR" { "OR" } else { "AND" });
+                    continue;
+                }
+                TokenType::Tag => ("tags".to_string(), "=".to_string(), t.value),
+                TokenType::Word | TokenType::Quoted => {
+                    ("content".to_string(), "~".to_string(), t.value)
+                }
+                TokenType::Operator | TokenType::Comparison => {
+                    // Only valid after a field name, handled below.
+                    pq.errors
+                        .push(format!("unexpected {:?} at {}", t.value, t.position));
+                    continue;
+                }
+                TokenType::Wildcard | TokenType::ParenOpen | TokenType::ParenClose => {
+                    pq.errors.push(format!("{:?} is not supported", t.value));
+                    continue;
+                }
             };
-            let value = tokens
-                .get(idx + 1)
-                .map(|next| next.value.clone())
-                .unwrap_or_default();
-            match name {
-                "sort" | "order" => pq.sort_by = value,
-                "limit" => {
-                    if let Ok(n) = value.parse::<i32>() {
-                        pq.limit = n;
+            // A word followed by ':' or a comparison is a field name.
+            let infix = tokens.next_if(|n| {
+                t.token_type == TokenType::Word
+                    && matches!(n.token_type, TokenType::Operator | TokenType::Comparison)
+            });
+            let (field, operator, value) = match infix {
+                None => (field, operator, value),
+                Some(op) => {
+                    let Some(v) = tokens
+                        .next_if(|n| matches!(n.token_type, TokenType::Word | TokenType::Quoted))
+                    else {
+                        pq.errors.push(format!("{value:?} has no value"));
+                        negated = false;
+                        logic = None;
+                        continue;
+                    };
+                    if !is_identifier(&value) {
+                        pq.errors.push(format!("{value:?} is not a field name"));
+                        continue;
                     }
-                }
-                "page" => {
-                    if let Ok(n) = value.parse::<i32>() {
-                        pq.page = n;
+                    let operator = if op.token_type == TokenType::Operator {
+                        "="
+                    } else {
+                        &op.value
+                    };
+                    if operator == "="
+                        && op.token_type == TokenType::Operator
+                        && ["sort", "order", "limit", "page"].contains(&value.as_str())
+                    {
+                        if negated || logic == Some("OR") {
+                            pq.errors
+                                .push(format!("{value} cannot be negated or OR-ed"));
+                        }
+                        negated = false;
+                        self.meta(&mut pq, &value, &v.value);
+                        continue;
                     }
+                    let field = self.field_aliases.get(&value).unwrap_or(&value);
+                    (field.clone(), operator.to_string(), v.value)
                 }
-                _ => {}
+            };
+            let operator = match (negated, operator.as_str()) {
+                (true, "=") => "!=".to_string(),
+                (true, "!=") => "=".to_string(),
+                _ => operator,
+            };
+            // `negated` on an "=" that came from a negated "!=" is not set: they cancel.
+            let clause_negated = negated && operator != "=";
+            if field == "content" && operator == "~" && !negated {
+                pq.keywords.push(value.clone());
             }
+            if field == "tags" {
+                pq.tags.push(value.clone());
+            }
+            if field == "domain" {
+                pq.domains.push(value.clone());
+            }
+            pq.clauses.push(QueryClause {
+                field,
+                operator,
+                value,
+                negated: clause_negated,
+                logic: logic.take().unwrap_or("AND").to_string(),
+            });
+            negated = false;
         }
-
+        if negated || logic.is_some() {
+            pq.errors.push("query ends with NOT, AND or OR".to_string());
+        }
         pq
     }
 
-    /// Returns the meta command name ("sort", "order", "limit", "page") for a
-    /// token that acts as a meta command, if any.
-    fn meta_op_name<'a>(&self, token: &'a Token) -> Option<&'a str> {
-        if token.token_type != TokenType::Operator {
-            return None;
-        }
-        let name = token.value.trim_end_matches(':');
-        if self
-            .sort_ops
-            .iter()
-            .any(|op| op.trim_end_matches(':') == name)
-        {
-            Some(name)
-        } else {
-            None
+    fn meta(&self, pq: &mut ParsedQuery, name: &str, value: &str) {
+        let lower = value.to_ascii_lowercase();
+        let number = value.parse::<i32>().ok().filter(|n| *n >= 1);
+        match name {
+            "order" if lower == "asc" || lower == "desc" => pq.sort_order = lower,
+            "sort" | "order" if is_identifier(value) => pq.sort_by = value.to_string(),
+            "limit" if number.is_some() => pq.limit = number.unwrap_or(pq.limit),
+            "page" if number.is_some() => pq.page = number.unwrap_or(pq.page),
+            _ => pq.errors.push(format!("bad {name} value {value:?}")),
         }
     }
 
-    fn tokenize(&self, query: &str) -> Vec<Token> {
-        let mut tokens = Vec::new();
-        let mut i = 0;
+    fn tokenize(&self, query: &str, errors: &mut Vec<String>) -> Vec<Token> {
         let chars: Vec<char> = query.chars().collect();
-
+        let mut tokens: Vec<Token> = Vec::new();
+        let mut i = 0;
         while i < chars.len() {
             let c = chars[i];
             if c.is_whitespace() {
                 i += 1;
                 continue;
             }
-
-            if c == '"' {
+            let start = i;
+            // Right after ':' or a comparison everything up to a space is the value.
+            let is_value = matches!(
+                tokens.last().map(|t| &t.token_type),
+                Some(TokenType::Operator | TokenType::Comparison)
+            );
+            let next = chars.get(i + 1).copied();
+            let (token_type, value) = if c == '"' {
                 let mut j = i + 1;
                 while j < chars.len() && chars[j] != '"' {
                     j += 1;
                 }
-                let value: String = chars[(i + 1)..j].iter().collect();
-                tokens.push(Token {
-                    token_type: TokenType::Quoted,
-                    value,
-                    position: i,
-                });
+                if j == chars.len() {
+                    errors.push("unterminated quote".to_string());
+                }
+                let value = chars[i + 1..j].iter().collect();
                 i = j + 1;
-            } else if c == '#' {
-                let mut j = i + 1;
-                while j < chars.len()
-                    && (chars[j].is_alphanumeric() || chars[j] == '-' || chars[j] == '_')
-                {
-                    j += 1;
+                (TokenType::Quoted, value)
+            } else if c == '(' || c == ')' {
+                i += 1;
+                let kind = if c == '(' {
+                    TokenType::ParenOpen
+                } else {
+                    TokenType::ParenClose
+                };
+                (kind, c.to_string())
+            } else if !is_value && c == '#' {
+                i += 1;
+                while i < chars.len() && (chars[i].is_alphanumeric() || "-_".contains(chars[i])) {
+                    i += 1;
                 }
-                let value: String = chars[(i + 1)..j].iter().collect();
-                tokens.push(Token {
-                    token_type: TokenType::Tag,
-                    value,
-                    position: i,
-                });
-                i = j;
-            } else if c == '(' {
-                tokens.push(Token {
-                    token_type: TokenType::ParenOpen,
-                    value: "(".to_string(),
-                    position: i,
-                });
-                i += 1;
-            } else if c == ')' {
-                tokens.push(Token {
-                    token_type: TokenType::ParenClose,
-                    value: ")".to_string(),
-                    position: i,
-                });
-                i += 1;
-            } else if c == '-' && i + 1 < chars.len() && chars[i + 1].is_alphabetic() {
-                tokens.push(Token {
-                    token_type: TokenType::Negation,
-                    value: "-".to_string(),
-                    position: i,
-                });
-                i += 1;
-            } else if c == '*' {
-                tokens.push(Token {
-                    token_type: TokenType::Wildcard,
-                    value: "*".to_string(),
-                    position: i,
-                });
-                i += 1;
-            } else if c == ':'
-                && !tokens.is_empty()
-                && tokens.last().unwrap().token_type == TokenType::Word
-            {
-                if let Some(last) = tokens.last_mut() {
-                    last.value.push(':');
-                    last.token_type = TokenType::Operator;
+                if i == start + 1 {
+                    errors.push("'#' without a tag name".to_string());
+                    continue;
                 }
+                (TokenType::Tag, chars[start + 1..i].iter().collect())
+            } else if !is_value && c == '-' && next.is_some_and(|n| !n.is_whitespace()) {
                 i += 1;
-            } else if "><!~".contains(c) && i + 1 < chars.len() && chars[i + 1] == '=' {
-                let value: String = chars[i..(i + 2)].iter().collect();
-                tokens.push(Token {
-                    token_type: TokenType::Comparison,
-                    value,
-                    position: i,
-                });
-                i += 2;
-            } else if c == '>' || c == '<' || c == '=' {
-                tokens.push(Token {
-                    token_type: TokenType::Comparison,
-                    value: c.to_string(),
-                    position: i,
-                });
+                (TokenType::Negation, "-".to_string())
+            } else if "><!~=".contains(c) && !is_value {
+                i += if c != '=' && next == Some('=') { 2 } else { 1 };
+                (TokenType::Comparison, chars[start..i].iter().collect())
+            } else if c == ':' && !is_value {
                 i += 1;
-            } else if c == '~' {
-                tokens.push(Token {
-                    token_type: TokenType::Comparison,
-                    value: "~".to_string(),
-                    position: i,
-                });
-                i += 1;
+                (TokenType::Operator, ":".to_string())
             } else {
-                // Check for logic ops
-                let remaining: String = chars[i..].iter().collect();
-                let lower_remaining = remaining.to_lowercase();
-                let mut found_logic = false;
-                for op in &self.logic_ops {
-                    let pattern = format!(" {} ", op);
-                    if lower_remaining.starts_with(&pattern) {
-                        tokens.push(Token {
-                            token_type: TokenType::Logic,
-                            value: op.to_uppercase(),
-                            position: i,
-                        });
-                        i += op.len() + 2;
-                        found_logic = true;
-                        break;
-                    }
+                while i < chars.len()
+                    && !chars[i].is_whitespace()
+                    && !"()\"".contains(chars[i])
+                    && (is_value || !":*!~<>=".contains(chars[i]))
+                {
+                    i += 1;
                 }
-
-                if !found_logic {
-                    let mut j = i;
-                    while j < chars.len()
-                        && !chars[j].is_whitespace()
-                        && !"()\":*!~<>=".contains(chars[j])
-                    {
-                        j += 1;
-                    }
-                    if j == i {
-                        // Guarantee forward progress on stray punctuation.
-                        j = i + 1;
-                    }
-                    let word: String = chars[i..j].iter().collect();
-                    let lower_word = word.to_lowercase();
-                    if self.logic_ops.contains(&lower_word) {
-                        tokens.push(Token {
-                            token_type: TokenType::Logic,
-                            value: word.to_uppercase(),
-                            position: i,
-                        });
-                    } else {
-                        tokens.push(Token {
-                            token_type: TokenType::Word,
-                            value: word,
-                            position: i,
-                        });
-                    }
-                    i = j;
+                if i == start {
+                    i += 1;
                 }
-            }
+                let word: String = chars[start..i].iter().collect();
+                let lower = word.to_ascii_lowercase();
+                if is_value {
+                    if word.contains('*') {
+                        errors.push("wildcards are not supported".to_string());
+                    }
+                    (TokenType::Word, word)
+                } else if word == "*" {
+                    (TokenType::Wildcard, word)
+                } else if lower == "not" {
+                    (TokenType::Negation, "-".to_string())
+                } else if lower == "and" || lower == "or" {
+                    (TokenType::Logic, lower.to_ascii_uppercase())
+                } else {
+                    (TokenType::Word, word)
+                }
+            };
+            tokens.push(Token {
+                token_type,
+                value,
+                position: start,
+            });
         }
-
         tokens
     }
 
-    fn build_clauses(&self, tokens: &[Token]) -> Vec<QueryClause> {
-        let mut clauses = Vec::new();
-        let mut i = 0;
-
-        while i < tokens.len() {
-            let t = &tokens[i];
-
-            if t.token_type == TokenType::Operator && i + 1 < tokens.len() {
-                let field_name = t.value.trim_end_matches(':');
-                if self.meta_op_name(t).is_some() {
-                    // Meta commands are consumed by parse(), they are not clauses.
-                    i += 2;
-                    continue;
-                }
-                let field_name = self
-                    .field_aliases
-                    .get(field_name)
-                    .map(|s| s.as_str())
-                    .unwrap_or(field_name);
-                let next_t = &tokens[i + 1];
-                clauses.push(QueryClause {
-                    field: field_name.to_string(),
-                    operator: "=".to_string(),
-                    value: next_t.value.clone(),
-                    ..QueryClause::default()
-                });
-                i += 2;
-            } else if t.token_type == TokenType::Tag {
-                clauses.push(QueryClause {
-                    field: "tags".to_string(),
-                    operator: "=".to_string(),
-                    value: t.value.clone(),
-                    ..QueryClause::default()
-                });
-                i += 1;
-            } else if t.token_type == TokenType::Negation && i + 1 < tokens.len() {
-                let next_t = &tokens[i + 1];
-                if next_t.token_type == TokenType::Tag {
-                    clauses.push(QueryClause {
-                        field: "tags".to_string(),
-                        operator: "!=".to_string(),
-                        value: next_t.value.clone(),
-                        negated: true,
-                        ..QueryClause::default()
-                    });
-                } else {
-                    clauses.push(QueryClause {
-                        field: "content".to_string(),
-                        operator: "!=".to_string(),
-                        value: next_t.value.clone(),
-                        negated: true,
-                        ..QueryClause::default()
-                    });
-                }
-                i += 2;
-            } else if t.token_type == TokenType::Comparison && i >= 1 && i + 1 < tokens.len() {
-                let prev = &tokens[i - 1];
-                clauses.push(QueryClause {
-                    field: prev.value.clone(),
-                    operator: t.value.clone(),
-                    value: tokens[i + 1].value.clone(),
-                    ..QueryClause::default()
-                });
-                i += 2;
-            } else {
-                i += 1;
-            }
-        }
-
-        clauses
-    }
-
-    pub fn to_sql_like(&self, query: &str) -> String {
+    /// Writes the query as a `SELECT` over a `tiles` table. Values are quoted and
+    /// `LIKE` patterns escaped; field names must be plain identifiers but are not
+    /// checked against a schema. Prefer your database's bound parameters where you
+    /// can. Fails if the query has any `errors`.
+    pub fn to_sql_like(&self, query: &str) -> Result<String, String> {
         let pq = self.parse(query);
-        let mut parts = Vec::new();
-        for c in &pq.clauses {
-            if c.field == "content" {
-                parts.push(format!("content LIKE '%{}%'", c.value));
-            } else if c.operator == "!=" {
-                parts.push(format!("{} != '{}'", c.field, c.value));
-            } else if c.operator == "~" {
-                parts.push(format!("{} LIKE '%{}%'", c.field, c.value));
-            } else {
-                parts.push(format!("{} = '{}'", c.field, c.value));
-            }
+        if !pq.errors.is_empty() {
+            return Err(pq.errors.join("; "));
         }
-        let where_clause = if parts.is_empty() {
-            "1=1".to_string()
-        } else {
-            parts.join(" AND ")
-        };
-        let order = if !pq.sort_by.is_empty() {
-            format!("ORDER BY {} {}", pq.sort_by, pq.sort_order.to_uppercase())
-        } else {
-            String::new()
-        };
-        format!(
-            "SELECT * FROM tiles WHERE {} {} LIMIT {}",
-            where_clause, order, pq.limit
-        )
+        if query.contains('\0') {
+            return Err("query contains NUL".to_string());
+        }
+        let mut condition = String::new();
+        for c in &pq.clauses {
+            let plain = c.value.replace('\'', "''");
+            let like = plain
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let mut part = match c.operator.as_str() {
+                "~" => format!("{} LIKE '%{like}%' ESCAPE '\\'", c.field),
+                op => format!("{} {op} '{plain}'", c.field),
+            };
+            if c.negated && c.operator != "!=" {
+                part = format!("NOT ({part})");
+            }
+            if !condition.is_empty() {
+                condition.push_str(&format!(" {} ", c.logic));
+            }
+            condition.push_str(&part);
+        }
+        if condition.is_empty() {
+            condition.push_str("1=1");
+        }
+        let mut sql = format!("SELECT * FROM tiles WHERE {condition}");
+        if !pq.sort_by.is_empty() {
+            let order = pq.sort_order.to_uppercase();
+            sql.push_str(&format!(" ORDER BY {} {order}", pq.sort_by));
+        }
+        sql.push_str(&format!(" LIMIT {}", pq.limit));
+        if pq.page > 1 {
+            let offset = i64::from(pq.page - 1) * i64::from(pq.limit);
+            sql.push_str(&format!(" OFFSET {offset}"));
+        }
+        Ok(sql)
     }
 
     pub fn stats(&self) -> HashMap<String, usize> {
@@ -452,6 +384,11 @@ impl QueryParser {
         map.insert("field_aliases".to_string(), self.field_aliases.len());
         map
     }
+}
+
+fn is_identifier(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 #[cfg(test)]
@@ -476,7 +413,7 @@ mod tests {
     fn test_sql_like() {
         let parser = QueryParser::new();
         let sql = parser.to_sql_like("domain:test");
-        assert!(sql.contains("domain = 'test'"));
+        assert!(sql.unwrap().contains("domain = 'test'"));
     }
 
     #[test]
@@ -486,7 +423,7 @@ mod tests {
         assert_eq!(pq.sort_by, "date");
         assert_eq!(pq.limit, 50);
         assert_eq!(pq.page, 3);
-        assert!(pq.clauses.is_empty());
+        assert!(pq.clauses.is_empty() && pq.errors.is_empty());
     }
 
     #[test]

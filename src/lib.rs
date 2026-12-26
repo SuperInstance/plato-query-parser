@@ -171,6 +171,18 @@ impl QueryParser {
                         logic = None;
                         continue;
                     };
+                    let comparison = op.token_type == TokenType::Comparison;
+                    if comparison
+                        && (!["=", "!=", ">", "<", ">=", "<=", "~"].contains(&op.value.as_str())
+                            || (v.token_type == TokenType::Word
+                                && v.value.starts_with(['=', '!', '<', '>', '~'])))
+                    {
+                        pq.errors
+                            .push(format!("unknown comparison after {value:?}"));
+                        negated = false;
+                        logic = None;
+                        continue;
+                    }
                     if !is_identifier(&value) {
                         pq.errors.push(format!("{value:?} is not a field name"));
                         continue;

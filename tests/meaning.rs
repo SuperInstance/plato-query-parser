@@ -72,3 +72,14 @@ fn any_input_returns() {
     }
     parser.parse(&"word ".repeat(100_000));
 }
+
+#[test]
+fn unknown_comparisons_are_errors() {
+    let p = QueryParser::default();
+    for q in ["a!b", "a~=b", "a!~b", "a==b", "a<>b", "a>=<5"] {
+        assert!(p.to_sql_like(q).is_err(), "{q}");
+    }
+    for q in ["a=b", "a!=b", "a<=b", "a>=b", "a~b", "a=\"=b\"", "a:~b"] {
+        assert!(p.to_sql_like(q).is_ok(), "{q}");
+    }
+}

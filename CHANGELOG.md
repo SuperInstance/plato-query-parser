@@ -13,4 +13,5 @@ Fixed:
 - Some punctuation made parsing loop until memory ran out.
 - `OR`, `NOT`, negated words, comparisons and `page:` were dropped or misread in the SQL.
 - Stricter quoting and field names in the SQL output.
+- Comparisons other than the listed ones, such as `<>`, `==` or `!`, are errors.
 - Long queries took quadratic time.

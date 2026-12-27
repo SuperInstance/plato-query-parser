@@ -83,3 +83,27 @@ fn unknown_comparisons_are_errors() {
         assert!(p.to_sql_like(q).is_ok(), "{q}");
     }
 }
+
+#[test]
+fn excluded_terms_are_not_listed_as_wanted() {
+    let p = QueryParser::new();
+    for q in [
+        "-#draft",
+        "NOT tag:draft",
+        "tag!=draft",
+        "domain!=rust",
+        "-domain:rust",
+        "domain>3",
+    ] {
+        let pq = p.parse(q);
+        assert!(pq.tags.is_empty() && pq.domains.is_empty(), "{q}: {pq:?}");
+    }
+    let pq = p.parse("#a domain:b NOT domain!=c");
+    assert_eq!(
+        (pq.tags, pq.domains),
+        (
+            vec!["a".to_string()],
+            vec!["b".to_string(), "c".to_string()]
+        )
+    );
+}

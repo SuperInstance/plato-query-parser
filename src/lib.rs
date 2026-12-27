@@ -218,10 +218,12 @@ impl QueryParser {
             if field == "content" && operator == "~" && !negated {
                 pq.keywords.push(value.clone());
             }
-            if field == "tags" {
+            // Only terms that are asked for are listed, not excluded or ranged ones.
+            let wanted = !clause_negated && (operator == "=" || operator == "~");
+            if field == "tags" && wanted {
                 pq.tags.push(value.clone());
             }
-            if field == "domain" {
+            if field == "domain" && wanted {
                 pq.domains.push(value.clone());
             }
             pq.clauses.push(QueryClause {
